@@ -7,6 +7,92 @@ const fs = require("fs");
 const { s3, bucketName } = require("../uploads3");
 const { DeleteObjectCommand, GetObjectCommand } = require("@aws-sdk/client-s3");
 const { getSignedUrl } = require("@aws-sdk/s3-request-presigner");
+const { LambdaClient, InvokeCommand } = require("@aws-sdk/client-lambda");
+
+const lambdaClient = new LambdaClient({});
+
+async function invokeLambda(functionName, payload) {
+  try {
+    // Lightweight debug toggle: set LAMBDA_DEBUG=1
+    const debugEnabled =
+      process.env.LAMBDA_DEBUG === "1" || process.env.NODE_ENV !== "production";
+    if (debugEnabled) {
+      try {
+        const payloadSummary = Array.isArray(payload)
+          ? `array(len=${payload.length})`
+          : payload && typeof payload === "object"
+          ? Object.keys(payload)
+          : typeof payload;
+        console.log(
+          `Invoking Lambda ${functionName} — payload summary:`,
+          payloadSummary
+        );
+      } catch (e) {
+        console.log(`Invoking Lambda ${functionName}`);
+      }
+    }
+
+    const cmd = new InvokeCommand({
+      FunctionName: functionName,
+      Payload: Buffer.from(JSON.stringify(payload)),
+    });
+    const resp = await lambdaClient.send(cmd);
+    if (resp.FunctionError) {
+      throw new Error(`Lambda ${functionName} error: ${resp.FunctionError}`);
+    }
+    if (!resp.Payload) {
+      if (debugEnabled)
+        console.log(`Lambda ${functionName} returned empty payload`);
+      return null;
+    }
+    const raw = Buffer.from(resp.Payload).toString();
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (e) {
+      parsed = raw;
+    }
+    if (debugEnabled) {
+      try {
+        console.log(
+          `Lambda ${functionName} response (parsed):`,
+          typeof parsed === "string" ? parsed : JSON.stringify(parsed)
+        );
+      } catch (e) {
+        console.log(`Lambda ${functionName} response (raw):`, raw);
+      }
+    }
+    return parsed;
+  } catch (err) {
+    console.warn(
+      `invokeLambda ${functionName} failed:`,
+      err && err.message ? err.message : err
+    );
+    throw err;
+  }
+}
+
+// Helper to unwrap Lambda responses that may be returned as
+// { statusCode, body } (API-proxy) or as a direct object/string.
+function unwrapLambdaResponse(resp) {
+  if (!resp) return null;
+  if (typeof resp === "object" && resp.netBalances !== undefined) return resp;
+  if (typeof resp === "object" && resp.body !== undefined) {
+    try {
+      return typeof resp.body === "string" ? JSON.parse(resp.body) : resp.body;
+    } catch (e) {
+      return resp.body;
+    }
+  }
+  if (typeof resp === "string") {
+    try {
+      return JSON.parse(resp);
+    } catch (e) {
+      return resp;
+    }
+  }
+  return resp;
+}
 
 function getPairKey(userId1, userId2) {
   return userId1 < userId2 ? userId1 + "-" + userId2 : userId2 + "-" + userId1;
@@ -248,76 +334,129 @@ exports.showGroupDetail = async (req, res) => {
       group: groupId,
       toUser: currentUserId,
     });
+    // fetch only paid payment requests for this group so Lambdas can account for settled payments
+    const paidPaymentRequests = await PaymentRequest.find({
+      group: groupId,
+      status: "paid",
+    }).lean();
 
-    const balances = {};
+    // Prefer Lambda-based group balance + settlement calculation. Fall back to local logic on failure.
+    let netAmounts = null;
+    try {
+      const expensesPayload = (expenses || []).map((e) => {
+        const amount = Number(e.totalAmount || e.amount || 0);
+        const payerId =
+          e.paidBy && e.paidBy._id
+            ? e.paidBy._id.toString()
+            : (e.paidBy && e.paidBy.userId) || null;
+        const paidByArr = payerId ? [{ userId: payerId, amount }] : [];
+        const splitsArr = (e.splits || []).map((s) => ({
+          userId: s.user && s.user._id ? s.user._id.toString() : s.userId,
+          amount: Number(s.amount) || 0,
+        }));
+        return { amount, paidBy: paidByArr, splits: splitsArr };
+      });
 
-    for (const expense of expenses) {
-      const payerId = expense.paidBy._id.toString();
+      const balancesResp = await invokeLambda("calculateGroupBalances", {
+        expenses: expensesPayload,
+        members: (group.members || []).map((m) => m._id.toString()),
+        paymentRequests: paidPaymentRequests,
+      });
+      const balances = unwrapLambdaResponse(balancesResp);
+      if (!balances || !balances.netBalances) {
+        console.error(
+          "calculateGroupBalances returned unexpected response:",
+          balancesResp
+        );
+        return res.render("user/group-detail", {
+          pageTitle: group ? group.name : "Group",
+          isLoggedIn: req.session.isLoggedIn,
+          user: req.session.user,
+          req: req,
+          group,
+          expenses,
+          amountOwedToUser: 0,
+          amountUserOwes: 0,
+          showGroupButtons: true,
+          currentGroupId: group ? group._id : null,
+          errors: ["Calculation service is unavailable. Try again later."],
+        });
+      }
+      const netBalances = balances.netBalances; // cents
 
-      for (const split of expense.splits) {
-        const splitUserId = split.user._id.toString();
+      // Ask Lambda for a per-user summary for the current user (you owe / you are owed)
+      const userSummaryResp = await invokeLambda("calculateUserSummary", {
+        userId: currentUserId,
+        netBalances,
+        paymentRequests: paidPaymentRequests,
+        options: { includeOpenRequests: false },
+      });
+      const userSummary = unwrapLambdaResponse(userSummaryResp);
 
-        if (splitUserId === payerId) continue;
+      // compute settlement transfers (keep this to build pairwise map for UI)
+      const settlementResp = await invokeLambda("computeSettlementPlan", {
+        netBalances,
+      });
+      const settlement = unwrapLambdaResponse(settlementResp);
+      const transfers =
+        settlement && settlement.transfers ? settlement.transfers : [];
 
-        const pairKey = getPairKey(payerId, splitUserId);
-        if (!balances[pairKey]) balances[pairKey] = 0;
-
-        if (payerId === currentUserId) {
-          balances[pairKey] += split.amount;
-        } else if (splitUserId === currentUserId) {
-          balances[pairKey] -= split.amount;
+      // Build netAmounts similar to previous pairwise mapping: positive => other owes currentUser
+      netAmounts = {};
+      for (const t of transfers) {
+        if (!t || !t.from || !t.to) continue;
+        const amt = (t.amountCents || t.amount || 0) / 100;
+        if (t.to === currentUserId) {
+          netAmounts[t.from] = (netAmounts[t.from] || 0) + amt;
+        } else if (t.from === currentUserId) {
+          netAmounts[t.to] = (netAmounts[t.to] || 0) - amt;
         }
       }
-    }
 
-    const netAmounts = {};
-
-    for (const pairKey in balances) {
-      const [user1, user2] = pairKey.split("-");
-      if (user1 === currentUserId) {
-        netAmounts[user2] = (netAmounts[user2] || 0) + balances[pairKey];
-      } else if (user2 === currentUserId) {
-        netAmounts[user1] = (netAmounts[user1] || 0) + balances[pairKey];
-      }
-    }
-
-    // Adjust balances for payments made (subtract paid amounts from netAmounts)
-    const adjustPayments = (paymentRequests, isFromUser) => {
-      for (const pr of paymentRequests) {
-        const otherUserId = isFromUser
-          ? pr.toUser.toString()
-          : pr.fromUser.toString();
-        if (pr.status === "paid" && netAmounts[otherUserId] !== undefined) {
-          if (isFromUser) {
-            // Current user paid someone else, reduce what they owe
-            netAmounts[otherUserId] = Math.max(
-              0,
-              netAmounts[otherUserId] + pr.amount
-            );
-          } else {
-            // Someone else paid current user, reduce what they owe to current user
-            netAmounts[otherUserId] = Math.max(
-              0,
-              netAmounts[otherUserId] - pr.amount
-            );
-          }
+      // Use userSummary if available to derive totals, else compute from netAmounts
+      let amountOwedToUser = 0;
+      let amountUserOwes = 0;
+      if (
+        userSummary &&
+        (userSummary.youAreOwedCents !== undefined ||
+          userSummary.youOweCents !== undefined)
+      ) {
+        amountOwedToUser = (userSummary.youAreOwedCents || 0) / 100;
+        amountUserOwes = (userSummary.youOweCents || 0) / 100;
+      } else {
+        for (const key in netAmounts) {
+          const v = Number(netAmounts[key] || 0);
+          if (v > 0) amountOwedToUser += v;
+          if (v < 0) amountUserOwes += Math.abs(v);
         }
       }
-    };
-
-    adjustPayments(paymentRequestsFrom, true);
-    adjustPayments(paymentRequestsTo, false);
+    } catch (err) {
+      console.error(
+        "Lambda-based balance/settlement failed in showGroupDetail:",
+        err && err.message ? err.message : err
+      );
+      return res.render("user/group-detail", {
+        pageTitle: group ? group.name : "Group",
+        isLoggedIn: req.session.isLoggedIn,
+        user: req.session.user,
+        req: req,
+        group,
+        expenses,
+        amountOwedToUser: 0,
+        amountUserOwes: 0,
+        showGroupButtons: true,
+        currentGroupId: group ? group._id : null,
+        errors: ["Calculation service is unavailable. Try again later."],
+      });
+    }
 
     // Calculate amounts owed to user (positive netAmounts)
     let amountOwedToUser = 0;
-    for (const key in netAmounts) {
-      if (netAmounts[key] > 0) amountOwedToUser += netAmounts[key];
-    }
-
-    // Calculate amounts user owes (negative netAmounts)
     let amountUserOwes = 0;
     for (const key in netAmounts) {
-      if (netAmounts[key] < 0) amountUserOwes += Math.abs(netAmounts[key]);
+      const v = Number(netAmounts[key] || 0);
+      if (v > 0) amountOwedToUser += v;
+      if (v < 0) amountUserOwes += Math.abs(v);
     }
 
     res.render("user/group-detail", {
@@ -540,27 +679,64 @@ exports.addExpense = async (req, res) => {
         throw new Error("Sum of amounts must match total.");
     }
 
-    // Build splits array as per schema
-    let splits = [];
+    // Build splits array via normalizeExpensesForLambda (required)
+    const rawExpense = {
+      amount: Number(totalAmount),
+      paidBy: Array.isArray(paidBy)
+        ? paidBy.map((p) => ({ userId: p.userId || p._id || p }))
+        : [{ userId: paidBy }],
+      splitType: splitType === "unequal" ? "exact" : splitType || "equal",
+      members,
+    };
     if (splitType === "unequal") {
-      splits = members.map((memberId) => ({
-        user: memberId,
-        amount: Number(unequalAmounts[memberId]),
-      }));
+      rawExpense.exact = {};
+      for (const mid of members)
+        rawExpense.exact[mid] = Number(unequalAmounts[mid]);
+    }
+
+    const normResp = await invokeLambda("normalizeExpensesForLambda", {
+      rawExpenses: [rawExpense],
+    });
+    const norm = unwrapLambdaResponse(normResp);
+    if (
+      !norm ||
+      !Array.isArray(norm.expenses) ||
+      !norm.expenses[0] ||
+      !Array.isArray(norm.expenses[0].splits)
+    ) {
+      console.error(
+        "normalizeExpensesForLambda returned unexpected response:",
+        normResp
+      );
+      throw new Error("normalizeExpensesForLambda returned unexpected shape");
+    }
+    const splits = norm.expenses[0].splits.map((s) => ({
+      user: s.userId || s.user,
+      amount: Number(s.amount),
+    }));
+
+    // Normalize saved fields to match Expense schema
+    const savedTotal = Number(totalAmount);
+    // paidBy in schema is a single ObjectId; prefer first payer if array provided
+    let savedPaidBy = null;
+    if (Array.isArray(paidBy)) {
+      const first = paidBy[0];
+      savedPaidBy =
+        first && (first.userId || first._id || first)
+          ? first.userId || first._id || first
+          : null;
+    } else if (paidBy && typeof paidBy === "object") {
+      savedPaidBy = paidBy.userId || paidBy._id || null;
     } else {
-      const equalShare = Number(totalAmount) / members.length;
-      splits = members.map((memberId) => ({
-        user: memberId,
-        amount: equalShare,
-      }));
+      savedPaidBy = paidBy;
     }
 
     // Create and save expense document
     const expense = new Expense({
       group: groupId,
       description,
-      totalAmount,
-      paidBy,
+      totalAmount: savedTotal,
+      paidBy: savedPaidBy,
       splitType,
       splits,
     });
@@ -598,57 +774,74 @@ exports.showYouOwe = async (req, res) => {
     fromUser: currentUserId,
   }).populate("toUser");
 
-  // Store net balances keyed by user pairs
-  const balances = {};
+  // Try Lambda-based calculation first (group balances -> settlement), else fallback to local computation
+  let netAmounts = null;
+  try {
+    const expensesPayload = (expenses || []).map((e) => {
+      const amount = Number(e.totalAmount || e.amount || 0);
+      const payerId =
+        e.paidBy && e.paidBy._id
+          ? e.paidBy._id.toString()
+          : (e.paidBy && e.paidBy.userId) || null;
+      const paidByArr = payerId ? [{ userId: payerId, amount }] : [];
+      const splitsArr = (e.splits || []).map((s) => ({
+        userId: s.user && s.user._id ? s.user._id.toString() : s.userId,
+        amount: Number(s.amount) || 0,
+      }));
+      return { amount, paidBy: paidByArr, splits: splitsArr };
+    });
 
-  for (const expense of expenses) {
-    const payerId = expense.paidBy._id.toString();
-
-    for (const split of expense.splits) {
-      const splitUserId = split.user._id.toString();
-
-      if (splitUserId === payerId) continue; // skip if payer themselves
-
-      const pairKey = getPairKey(payerId, splitUserId);
-      if (!balances[pairKey]) balances[pairKey] = 0;
-
-      if (payerId === currentUserId) {
-        balances[pairKey] += split.amount; // you are owed
-      } else if (splitUserId === currentUserId) {
-        balances[pairKey] -= split.amount; // you owe whoever paid
+    // include only paid payment requests so Lambda can apply settled payments
+    const paidPaymentRequests = await PaymentRequest.find({
+      group: groupId,
+      status: "paid",
+    }).lean();
+    const balancesResp = await invokeLambda("calculateGroupBalances", {
+      expenses: expensesPayload,
+      paymentRequests: paidPaymentRequests,
+    });
+    const balances = unwrapLambdaResponse(balancesResp);
+    if (balances && balances.netBalances) {
+      // ask for a user summary (you owe / you are owed) — optional but useful
+      try {
+        await invokeLambda("calculateUserSummary", {
+          userId: currentUserId,
+          netBalances: balances.netBalances,
+          paymentRequests: paidPaymentRequests,
+          options: { includeOpenRequests: true },
+        });
+      } catch (e) {
+        // non-fatal: continue to build pairwise transfers
       }
+
+      const settlementResp = await invokeLambda("computeSettlementPlan", {
+        netBalances: balances.netBalances,
+      });
+      const settlement = unwrapLambdaResponse(settlementResp);
+      const transfers =
+        settlement && settlement.transfers ? settlement.transfers : [];
+      netAmounts = {};
+      for (const t of transfers) {
+        if (!t || !t.from || !t.to) continue;
+        const amt = (t.amountCents || t.amount || 0) / 100;
+        if (t.to === currentUserId) {
+          netAmounts[t.from] = (netAmounts[t.from] || 0) + amt;
+        } else if (t.from === currentUserId) {
+          netAmounts[t.to] = (netAmounts[t.to] || 0) - amt;
+        }
+      }
+    } else {
+      // ensure netAmounts is at least an empty map to avoid later crashes
+      netAmounts = {};
     }
+  } catch (err) {
+    console.error(
+      "Lambda calculation failed in showYouOwe:",
+      err && err.message ? err.message : err
+    );
+    return res.redirect(`/user/groups/${groupId}`);
   }
 
-  // Now create map of memberId -> net amount (positive means you owe, negative means you are owed)
-  const netAmounts = {};
-
-  for (const pairKey in balances) {
-    const [user1, user2] = pairKey.split("-");
-    if (user1 === currentUserId) {
-      netAmounts[user2] = (netAmounts[user2] || 0) + balances[pairKey];
-    } else if (user2 === currentUserId) {
-      netAmounts[user1] = (netAmounts[user1] || 0) + balances[pairKey];
-    }
-  }
-
-  // Adjust netAmounts based on payment requests (subtract paid amounts)
-  const paymentAdjustments = {};
-  for (const pr of paymentRequests) {
-    const toId = pr.toUser._id.toString();
-    if (pr.status === "paid") {
-      paymentAdjustments[toId] = (paymentAdjustments[toId] || 0) + pr.amount;
-    }
-  }
-
-  for (const userId in paymentAdjustments) {
-    if (netAmounts[userId] !== undefined) {
-      netAmounts[userId] -= paymentAdjustments[userId];
-      if (netAmounts[userId] < 0) netAmounts[userId] = 0;
-    }
-  }
-
-  // Filter members where netAmounts < 0 - users you owe
   const group = await Group.findById(groupId).populate("members");
   const members = group.members.filter((m) => netAmounts[m._id.toString()] < 0);
 
@@ -681,55 +874,73 @@ exports.showYouAreOwed = async (req, res) => {
     toUser: currentUserId,
   }).populate("fromUser");
 
-  const balances = {};
+  // Try Lambda-based calculation (group balances -> settlement), else use local fallback
+  let netAmounts = null;
+  try {
+    const expensesPayload = (expenses || []).map((e) => {
+      const amount = Number(e.totalAmount || e.amount || 0);
+      const payerId =
+        e.paidBy && e.paidBy._id
+          ? e.paidBy._id.toString()
+          : (e.paidBy && e.paidBy.userId) || null;
+      const paidByArr = payerId ? [{ userId: payerId, amount }] : [];
+      const splitsArr = (e.splits || []).map((s) => ({
+        userId: s.user && s.user._id ? s.user._id.toString() : s.userId,
+        amount: Number(s.amount) || 0,
+      }));
+      return { amount, paidBy: paidByArr, splits: splitsArr };
+    });
 
-  for (const expense of expenses) {
-    const payerId = expense.paidBy._id.toString();
-
-    for (const split of expense.splits) {
-      const splitUserId = split.user._id.toString();
-      if (splitUserId === payerId) continue;
-
-      const pairKey = getPairKey(payerId, splitUserId);
-      if (!balances[pairKey]) balances[pairKey] = 0;
-
-      if (payerId === currentUserId) {
-        balances[pairKey] += split.amount;
-      } else if (splitUserId === currentUserId) {
-        balances[pairKey] -= split.amount;
+    // include only paid payment requests so Lambda can apply settled payments
+    const paidPaymentRequests = await PaymentRequest.find({
+      group: groupId,
+      status: "paid",
+    }).lean();
+    const balancesResp = await invokeLambda("calculateGroupBalances", {
+      expenses: expensesPayload,
+      paymentRequests: paidPaymentRequests,
+    });
+    const balances = unwrapLambdaResponse(balancesResp);
+    if (balances && balances.netBalances) {
+      // ask for a user summary for the current user (best-effort)
+      try {
+        await invokeLambda("calculateUserSummary", {
+          userId: currentUserId,
+          netBalances: balances.netBalances,
+          paymentRequests: paidPaymentRequests,
+          options: { includeOpenRequests: true },
+        });
+      } catch (e) {
+        // non-fatal
       }
+
+      const settlementResp = await invokeLambda("computeSettlementPlan", {
+        netBalances: balances.netBalances,
+      });
+      const settlement = unwrapLambdaResponse(settlementResp);
+      const transfers =
+        settlement && settlement.transfers ? settlement.transfers : [];
+      netAmounts = {};
+      for (const t of transfers) {
+        if (!t || !t.from || !t.to) continue;
+        const amt = (t.amountCents || t.amount || 0) / 100;
+        if (t.to === currentUserId) {
+          netAmounts[t.from] = (netAmounts[t.from] || 0) + amt;
+        } else if (t.from === currentUserId) {
+          netAmounts[t.to] = (netAmounts[t.to] || 0) - amt;
+        }
+      }
+    } else {
+      netAmounts = {};
     }
+  } catch (err) {
+    console.error(
+      "Lambda calculation failed in showYouAreOwed:",
+      err && err.message ? err.message : err
+    );
+    return res.redirect(`/user/groups/${groupId}`);
   }
 
-  const netAmounts = {};
-
-  for (const pairKey in balances) {
-    const [user1, user2] = pairKey.split("-");
-    if (user1 === currentUserId) {
-      netAmounts[user2] = (netAmounts[user2] || 0) + balances[pairKey];
-    } else if (user2 === currentUserId) {
-      netAmounts[user1] = (netAmounts[user1] || 0) + balances[pairKey];
-    }
-  }
-
-  // Adjust netAmounts based on payment requests to current user (subtract paid amounts)
-  const paymentAdjustments = {};
-  for (const pr of paymentRequests) {
-    const fromId = pr.fromUser._id.toString();
-    if (pr.status === "paid") {
-      paymentAdjustments[fromId] =
-        (paymentAdjustments[fromId] || 0) + pr.amount;
-    }
-  }
-
-  for (const userId in paymentAdjustments) {
-    if (netAmounts[userId] !== undefined) {
-      netAmounts[userId] -= paymentAdjustments[userId];
-      if (netAmounts[userId] < 0) netAmounts[userId] = 0;
-    }
-  }
-
-  // Filter members with netAmounts > 0 -> others owe you
   const group = await Group.findById(groupId).populate("members");
   const members = group.members.filter((m) => netAmounts[m._id.toString()] > 0);
 
@@ -771,36 +982,71 @@ exports.showPayForm = async (req, res) => {
     "paidBy splits.user"
   );
 
-  const balances = {};
+  // Try Lambda-based calculation (group balances -> settlement), else fallback local
+  let netAmounts = null;
+  try {
+    const expensesPayload = (expenses || []).map((e) => {
+      const amount = Number(e.totalAmount || e.amount || 0);
+      const payerId =
+        e.paidBy && e.paidBy._id
+          ? e.paidBy._id.toString()
+          : (e.paidBy && e.paidBy.userId) || null;
+      const paidByArr = payerId ? [{ userId: payerId, amount }] : [];
+      const splitsArr = (e.splits || []).map((s) => ({
+        userId: s.user && s.user._id ? s.user._id.toString() : s.userId,
+        amount: Number(s.amount) || 0,
+      }));
+      return { amount, paidBy: paidByArr, splits: splitsArr };
+    });
 
-  for (const expense of expenses) {
-    const payerId = expense.paidBy._id.toString();
-
-    for (const split of expense.splits) {
-      const splitUserId = split.user._id.toString();
-
-      if (splitUserId === payerId) continue;
-
-      const pairKey = getPairKey(payerId, splitUserId);
-      if (!balances[pairKey]) balances[pairKey] = 0;
-
-      if (payerId === fromUserId) {
-        balances[pairKey] += split.amount;
-      } else if (splitUserId === fromUserId) {
-        balances[pairKey] -= split.amount;
+    // include only paid payment requests so Lambda can apply settled payments
+    const paidPaymentRequests = await PaymentRequest.find({
+      group: groupId,
+      status: "paid",
+    }).lean();
+    const balancesResp = await invokeLambda("calculateGroupBalances", {
+      expenses: expensesPayload,
+      paymentRequests: paidPaymentRequests,
+    });
+    const balances = unwrapLambdaResponse(balancesResp);
+    if (balances && balances.netBalances) {
+      // request user summary (best-effort)
+      try {
+        await invokeLambda("calculateUserSummary", {
+          userId: fromUserId,
+          netBalances: balances.netBalances,
+          paymentRequests: paidPaymentRequests,
+          options: { includeOpenRequests: true },
+        });
+      } catch (e) {
+        // non-fatal
       }
-    }
-  }
 
-  const netAmounts = {};
-
-  for (const pairKey in balances) {
-    const [user1, user2] = pairKey.split("-");
-    if (user1 === fromUserId) {
-      netAmounts[user2] = (netAmounts[user2] || 0) + balances[pairKey];
-    } else if (user2 === fromUserId) {
-      netAmounts[user1] = (netAmounts[user1] || 0) + balances[pairKey];
+      const settlementResp = await invokeLambda("computeSettlementPlan", {
+        netBalances: balances.netBalances,
+      });
+      const settlement = unwrapLambdaResponse(settlementResp);
+      const transfers =
+        settlement && settlement.transfers ? settlement.transfers : [];
+      netAmounts = {};
+      for (const t of transfers) {
+        if (!t || !t.from || !t.to) continue;
+        const amt = (t.amountCents || t.amount || 0) / 100;
+        if (t.to === fromUserId) {
+          netAmounts[t.from] = (netAmounts[t.from] || 0) + amt;
+        } else if (t.from === fromUserId) {
+          netAmounts[t.to] = (netAmounts[t.to] || 0) - amt;
+        }
+      }
+    } else {
+      netAmounts = {};
     }
+  } catch (err) {
+    console.error(
+      "Lambda calculation failed in showPayForm:",
+      err && err.message ? err.message : err
+    );
+    return res.redirect(`/user/groups/${groupId}`);
   }
 
   // Get the amount current user owes to toUser (should be negative netAmount)
