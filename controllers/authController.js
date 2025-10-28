@@ -75,6 +75,7 @@ const getSignup = (req, res, next) => {
       firstName: "",
       lastName: "",
       email: "",
+      phone: "",
       upiLink: "",
       password: "",
     },
@@ -101,6 +102,15 @@ const postSignup = [
     .isEmail()
     .withMessage("Please enter a valid email address")
     .normalizeEmail(),
+
+  check("phone")
+    .trim()
+    .notEmpty()
+    .withMessage("Phone number is required")
+    .matches(/^[6-9]\d{9}$/)
+    .withMessage(
+      "Please enter a valid 10-digit Indian mobile number (e.g., 9876543210)"
+    ),
 
   check("upiLink")
     .trim()
@@ -145,7 +155,7 @@ const postSignup = [
   }),
 
   (req, res, next) => {
-    const { firstName, lastName, email, upiLink, password, userType } =
+    const { firstName, lastName, email, phone, upiLink, password, userType } =
       req.body;
     const errors = validationResult(req);
 
@@ -155,7 +165,15 @@ const postSignup = [
         currentPage: "Signup",
         isLoggedIn: false,
         errors: errors.array().map((err) => err.msg),
-        oldInput: { firstName, lastName, email, upiLink, password, userType },
+        oldInput: {
+          firstName,
+          lastName,
+          email,
+          phone,
+          upiLink,
+          password,
+          userType,
+        },
         user: {},
       });
     }
@@ -167,8 +185,9 @@ const postSignup = [
           firstName,
           lastName,
           email,
+          phone, // Now required
           password: hashedPassword,
-          upiLink, // Always save since it's now required
+          upiLink, // Already required
           userType,
         });
         return user.save();
@@ -183,7 +202,7 @@ const postSignup = [
           currentPage: "Signup",
           isLoggedIn: false,
           errors: [err.message],
-          oldInput: { firstName, lastName, email, upiLink, userType },
+          oldInput: { firstName, lastName, email, phone, upiLink, userType },
           user: {},
         });
       });

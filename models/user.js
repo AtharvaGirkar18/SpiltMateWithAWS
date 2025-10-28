@@ -28,11 +28,14 @@ const userSchema = new mongoose.Schema({
     type: String, // optional S3 object key for the profile photo (e.g. 'profile-images/uuid.jpg')
   },
   phone: {
-    type: String, // optional phone number
+    type: String,
+    required: true, // Required for notifications
     trim: true,
   },
   upiLink: {
-    type: String, // user's UPI payment link or ID for receiving money
+    type: String,
+    required: true, // Required for easy expense settlements
+    trim: true,
   },
   createdAt: {
     type: Date,
